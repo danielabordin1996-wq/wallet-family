@@ -1,0 +1,78 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function io() { return request.auth != null && request.auth.token.email_verified == true; }
+    function gruppoDoc(g) { return /databases/$(database)/documents/gruppi/$(g); }
+    function membroDoc(g) { return /databases/$(database)/documents/gruppi/$(g)/membri/$(request.auth.uid); }
+    function membro(g) { return io() && exists(membroDoc(g)) && get(membroDoc(g)).data.attivo == true; }
+    function testo(v, max) { return v is string && v.size() > 0 && v.size() <= max; }
+    function invitoValido(g, codice) {
+      return codice is string && codice.matches('^[A-Za-z0-9]{24}$')
+        && get(/databases/$(database)/documents/inviti/$(codice)).data.gruppo == g
+        && get(/databases/$(database)/documents/inviti/$(codice)).data.scade > request.time;
+    }
+
+    // Profilo privato: lo vede solo il proprietario.
+    match /utenti/{uid} {
+      allow read, write: if io() && request.auth.uid == uid;
+    }
+
+    // Inviti: si aprono solo conoscendo il codice, non si possono elencare.
+    match /inviti/{codice} {
+      allow get: if io();
+      allow create: if membro(request.resource.data.gruppo)
+        && codice.matches('^[A-Za-z0-9]{24}$')
+        && request.resource.data.keys().hasOnly(['gruppo', 'nomeGruppo', 'da', 'daNome', 'scade'])
+        && request.resource.data.da == request.auth.uid
+        && testo(request.resource.data.nomeGruppo, 40)
+        && testo(request.resource.data.daNome, 40)
+        && request.resource.data.scade is timestamp
+        && request.resource.data.scade <= request.time + duration.value(8, 'd');
+      allow delete: if membro(resource.data.gruppo);
+    }
+
+    match /gruppi/{g} {
+      allow get: if membro(g);
+      allow create: if io()
+        && request.resource.data.keys().hasOnly(['nome', 'creatoDa', 'ts'])
+        && request.resource.data.creatoDa == request.auth.uid
+        && testo(request.resource.data.nome, 40);
+
+      match /membri/{uid} {
+        function dati() { return request.resource.data; }
+        function profiloOk() {
+          return dati().keys().hasOnly(['nome', 'cognome', 'email', 'attivo', 'ts', 'invito'])
+            && testo(dati().nome, 40) && testo(dati().cognome, 40)
+            && dati().email == request.auth.token.email
+            && dati().ts is number && dati().attivo is bool;
+        }
+        function cambia() { return dati().diff(resource.data).affectedKeys(); }
+
+        allow get: if io() && request.auth.uid == uid;
+        allow list: if membro(g);
+        // Si entra creando il gruppo, oppure con un invito ancora valido.
+        allow create: if io() && request.auth.uid == uid && profiloOk() && dati().attivo == true
+          && ((!exists(gruppoDoc(g)) && getAfter(gruppoDoc(g)).data.creatoDa == uid)
+              || invitoValido(g, dati().invito));
+        // Ognuno aggiorna i propri dati o esce; per rientrare serve un nuovo invito valido.
+        // Chi ha creato il gruppo può far uscire gli altri.
+        allow update: if (io() && request.auth.uid == uid && profiloOk() && dati().ts == resource.data.ts
+              && (resource.data.attivo == true || dati().attivo == false || invitoValido(g, dati().invito)))
+          || (membro(g) && get(gruppoDoc(g)).data.creatoDa == request.auth.uid
+              && cambia().hasOnly(['attivo']) && dati().attivo == false);
+      }
+
+      match /movimenti/{id} {
+        allow read, delete: if membro(g);
+        allow create, update: if membro(g)
+          && request.resource.data.tipo in ['out', 'in']
+          && request.resource.data.importo is number && request.resource.data.importo > 0
+          && testo(request.resource.data.categoria, 80)
+          && testo(request.resource.data.utente, 128);
+      }
+      match /ricorrenze/{id} { allow read, write: if membro(g); }
+      match /persone/{id} { allow read, write: if membro(g); }
+      match /impostazioni/{id} { allow read, write: if membro(g); }
+    }
+  }
+}
